@@ -44,6 +44,16 @@ FEEDS = [
     {"name": "Consulting Companies", "url": news_search('Accenture AI OR "EY technology" OR "EY artificial intelligence"')},
 ]
 
+# Startup lane: separate sources with their own daily slots, so they never
+# compete with (or push out) the main articles above.
+STARTUP_FEEDS = [
+    {"name": "Silicon Republic", "url": "https://www.siliconrepublic.com/feed"},
+    {"name": "Sifted", "url": "https://sifted.eu/feed"},
+    {"name": "Tech.eu", "url": "https://tech.eu/feed/"},
+    {"name": "TechCrunch Startups", "url": "https://techcrunch.com/category/startups/feed/"},
+    {"name": "AI Oversight Startups", "url": news_search('("AI assurance" OR "AI governance" OR "AI safety" OR "AI compliance") (startup OR raises OR funding) when:2d')},
+]
+
 # ---------------------------------------------------------------------------
 # Keyword categories (word-boundary matched, case-insensitive)
 # ---------------------------------------------------------------------------
@@ -84,7 +94,28 @@ CATEGORY_WEIGHT = {
     "AI_Safety": 5, "RSI_AGI": 5, "Personal_Agents": 5,
     "Geopolitics": 4, "Irish_Affairs": 4, "Companies": 2,
 }
-MAX_ARTICLES_PER_DAY = 10
+
+# Startup lane. An item needs an AI-oversight term, an early-career opening, or
+# a funding headline that also touches STARTUP_FIT. Funding alone is too broad.
+STARTUP_KEYWORDS: dict[str, list[str]] = {
+    "AI_Oversight": ["AI safety", "AI governance", "AI assurance", "AI compliance",
+           "AI oversight", "AI audit", "AI auditing", "AI auditor", "AI evaluation",
+           "AI evaluations", "AI regulation", "AI Act", "responsible AI",
+           "interpretability", "red teaming", "safety auditor", "safety auditors"],
+    "Funding": ["raises", "raised", "raise", "secures", "closes", "funding round",
+           "seed round", "pre-seed", "seed funding", "Series A", "Series B",
+           "Series C", "Series D"],
+    "Early_Career": ["graduate programme", "graduate program", "graduate jobs",
+           "graduate roles", "fellowship", "fellowships", "internship",
+           "internships", "traineeship", "entry-level"],
+}
+STARTUP_FIT = ["AI", "artificial intelligence", "machine learning", "Ireland", "Irish",
+           "Dublin", "Galway", "Cork", "Limerick", "defence", "defense", "drone",
+           "neurotech", "neurotechnology", "biotech", "robotics"]
+STARTUP_WEIGHT = {"AI_Oversight": 6, "Funding": 3, "Early_Career": 4}
+
+MAX_ARTICLES_PER_DAY = 10          # main lane
+MAX_STARTUP_ARTICLES_PER_DAY = 5   # startup lane, on top of the main 10
 DAILY_STATE_FILE = Path("daily_state.json")
 
 # Known hard-paywall domains; this is a best-effort filter, not a paywall detector.
@@ -308,14 +339,42 @@ def relevance_score(entry: dict, categories: list[str]) -> int:
         score -= 6
     return score
 
+def startup_match(entry: dict) -> tuple[int, list[str]]:
+    """Score a startup-lane entry. Returns (0, []) when it should be skipped."""
+    title = strip_html(entry.get("title", ""))
+    text = title + " " + strip_html(entry.get("summary", ""))
+    if any(_matches(text, t) for t in ["sponsored", "advertisement"]):
+        return 0, []
+
+    def hit(where: str, terms: list[str]) -> bool:
+        return any(_matches(where, t) for t in terms)
+
+    found = []
+    if hit(text, STARTUP_KEYWORDS["AI_Oversight"]):
+        found.append("AI_Oversight")
+    # Summaries often mention old rounds in passing, so funding must be in the headline.
+    if hit(title, STARTUP_KEYWORDS["Funding"]) and ("AI_Oversight" in found or hit(text, STARTUP_FIT)):
+        found.append("Funding")
+    if hit(title, STARTUP_KEYWORDS["Early_Career"]):
+        found.append("Early_Career")
+    if not found:
+        return 0, []
+    score = sum(STARTUP_WEIGHT[c] for c in found)
+    if hit(title, STARTUP_KEYWORDS["AI_Oversight"]):
+        score += 2
+    if hit(text, ["Ireland", "Irish", "Dublin", "Galway", "Cork", "Limerick", "London"]):
+        score += 2
+    return score, found
+
 def load_daily_state() -> dict:
     try:
         return json.loads(DAILY_STATE_FILE.read_text())
     except (OSError, ValueError):
         return {"date": "", "sent": 0}
 
-def save_daily_state(date: str, count: int) -> None:
-    DAILY_STATE_FILE.write_text(json.dumps({"date": date, "sent": count}, indent=2) + "\n")
+def save_daily_state(date: str, count: int, startup_count: int) -> None:
+    DAILY_STATE_FILE.write_text(json.dumps(
+        {"date": date, "sent": count, "sent_startups": startup_count}, indent=2) + "\n")
 
 # ---------------------------------------------------------------------------
 # Main
@@ -333,12 +392,16 @@ def main() -> None:
     first_run = not seen
     today = datetime.now(timezone.utc).date().isoformat()
     state = load_daily_state()
-    sent_today = int(state.get("sent", 0)) if state.get("date") == today else 0
-    available = max(0, MAX_ARTICLES_PER_DAY - sent_today)
+    same_day = state.get("date") == today
+    sent = {
+        "main": int(state.get("sent", 0)) if same_day else 0,
+        "startups": int(state.get("sent_startups", 0)) if same_day else 0,
+    }
+    caps = {"main": MAX_ARTICLES_PER_DAY, "startups": MAX_STARTUP_ARTICLES_PER_DAY}
     now = datetime.now(timezone.utc).isoformat()
-    candidates = []
+    candidates = {"main": [], "startups": []}
 
-    for feed in FEEDS:
+    for lane, feed in [("main", f) for f in FEEDS] + [("startups", f) for f in STARTUP_FEEDS]:
         print(f"Checking {feed['name']}")
         data = fetch_bytes(feed["url"])
         if data is None:
@@ -352,44 +415,51 @@ def main() -> None:
                 continue
             if not dry_run:
                 seen[key] = now  # prevent old backlog and repeat alerts
-            if first_run:
+            if first_run or paywalled(entry.get("link", "")):
                 continue
-            categories = matched_categories(entry)
-            if not categories or paywalled(entry.get("link", "")):
-                continue
+            if lane == "startups":
+                score, categories = startup_match(entry)
+                if not categories:
+                    continue
+            else:
+                categories = matched_categories(entry)
+                if not categories:
+                    continue
+                score = relevance_score(entry, categories)
+                if score < 5:
+                    continue
             title = strip_html(entry.get("title", ""))
-            score = relevance_score(entry, categories)
-            if score < 5:
-                continue
-            candidates.append((score, title, feed["name"], categories, entry))
+            candidates[lane].append((score, title, feed["name"], categories, entry))
 
-    candidates.sort(key=lambda x: (-x[0], x[1].lower()))
-    chosen = []
-    story_ids = set()
-    for score, title, source, categories, entry in candidates:
-        signature = story_signature(title)
-        if signature in story_ids:
-            continue
-        story_ids.add(signature)
-        chosen.append((score, title, source, categories, entry))
-
-    alerts_sent = 0
     if first_run:
         print(f"First run: seeded {len(seen)} entries, no alerts.")
-    else:
-        for score, title, source, categories, entry in chosen[:available]:
-            print(f"MATCH score={score} [{', '.join(categories)}]: {title}")
+    story_ids = set()  # shared, so one story is never sent in both lanes
+    for lane, items in candidates.items():
+        items.sort(key=lambda x: (-x[0], x[1].lower()))
+        chosen = []
+        available = max(0, caps[lane] - sent[lane])
+        for item in items:
+            if len(chosen) >= available:
+                break
+            signature = story_signature(item[1])
+            if signature in story_ids:
+                continue
+            story_ids.add(signature)
+            chosen.append(item)
+        for score, title, source, categories, entry in chosen:
+            print(f"MATCH {lane} score={score} [{', '.join(categories)}]: {title}")
             if dry_run:
-                alerts_sent += 1
+                sent[lane] += 1
                 continue
             message = build_message(source, categories, title, entry.get("link", ""),
                                     entry.get("summary", ""))
             if send_telegram(token, chat_id, message):
-                alerts_sent += 1
+                sent[lane] += 1
     if not dry_run:
         save_seen(seen)
-        save_daily_state(today, sent_today + alerts_sent)
-    print(f"Done: {alerts_sent} alerts; daily cap {MAX_ARTICLES_PER_DAY}.")
+        save_daily_state(today, sent["main"], sent["startups"])
+    print(f"Done: today {sent['main']}/{caps['main']} main, "
+          f"{sent['startups']}/{caps['startups']} startups.")
 
 
 if __name__ == "__main__":
